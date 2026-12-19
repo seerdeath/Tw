@@ -1,6 +1,8 @@
 class_name TwentyOneMatch
 extends RefCounted
 
+const MAX_TRUMPS_PER_TURN = 2
+
 const Catalog = preload("res://scripts/card_catalog.gd")
 
 var config = {}
@@ -33,7 +35,9 @@ static func default_config() -> Dictionary:
 	return {
 		"preset": "duel",
 		"lives": 10,
-		"starting_trumps": 3,
+		"starting_trumps": 1,
+		"hard_chance": 0.3,
+		"bonus_trump_chance": 0.05,
 		"hand_limit": 7,
 		"tie_damage": false
 	}
@@ -42,12 +46,17 @@ static func preset_config(preset: String) -> Dictionary:
 	var settings = default_config()
 	settings["preset"] = preset
 	match preset:
-		"blitz":
-			settings["lives"] = 5
+		"classic":
+			settings["hard_chance"] = 0.0
 		"hardcore":
-			settings["starting_trumps"] = 5
-			settings["hand_limit"] = 9
-			settings["tie_damage"] = true
+			settings["hard_chance"] = 0.7
+		"madness":
+			settings["hard_chance"] = 1.0
+		"pure":
+			settings["starting_trumps"] = 0
+			settings["bonus_trump_chance"] = 0.0
+		_:
+			settings["preset"] = "duel"
 	return settings
 
 func new_match(seed_value: int = -1) -> void:
@@ -58,6 +67,11 @@ func new_match(seed_value: int = -1) -> void:
 	players = [_new_player(), _new_player()]
 	number_deck.clear()
 	trump_deck = Catalog.make_deck()
+	var chance = float(config["hard_chance"])
+	if chance == 0.0 or chance == 1.0:
+		trump_deck = trump_deck.filter(func(id): return Catalog.is_hard(id) == (chance == 1.0))
+	if config["preset"] == "pure":
+		trump_deck.clear()
 	trump_discard.clear()
 	event_log.clear()
 	phase = "idle"
@@ -118,7 +132,7 @@ func get_legal_actions(player: int) -> Dictionary:
 		return result
 	result["stay"] = true
 	result["hit"] = not number_deck.is_empty() and not number_draw_blocked(player)
-	if not trumps_locked(player):
+	if config["preset"] != "pure" and turn_trump_count < MAX_TRUMPS_PER_TURN and not trumps_locked(player):
 		result["trumps"] = players[player]["trumps"].duplicate()
 	return result
 
@@ -130,6 +144,8 @@ func hit(player: int) -> bool:
 		last_error = "Получение числовой карты сейчас запрещено."
 		return false
 	_draw_next_number(player)
+	if config["preset"] != "pure" and rng.randf() < float(config["bonus_trump_chance"]):
+		_draw_trumps(player, 1)
 	consecutive_stays = 0
 	_pass_turn()
 	return true
@@ -149,6 +165,9 @@ func stay(player: int) -> bool:
 func play_trump(player: int, card_id: String) -> bool:
 	if phase != "turn" or player != current_player:
 		last_error = "Козырь можно сыграть только в свой ход."
+		return false
+	if config["preset"] == "pure" or turn_trump_count >= MAX_TRUMPS_PER_TURN:
+		last_error = "Trump play unavailable in this mode or turn."
 		return false
 	var hand = players[player]["trumps"]
 	var hand_index = hand.find(card_id)
@@ -217,7 +236,7 @@ func _apply_trump_effect(player: int, card_id: String) -> void:
 			_draw_best_number(player)
 		"ultimate_draw":
 			_draw_best_number(player)
-			_draw_trumps(player, 2)
+			_draw_trumps(player, 1)
 		"return_card":
 			_return_last_open(player)
 		"remove_card":
@@ -238,9 +257,9 @@ func _apply_trump_effect(player: int, card_id: String) -> void:
 			_draw_trumps(player, 3)
 		"trump_switch_plus":
 			_discard_random_trumps(player, 1)
-			_draw_trumps(player, 4)
-		"conjure":
 			_draw_trumps(player, 3)
+		"conjure":
+			_draw_trumps(player, 2)
 		"happiness":
 			_draw_trumps(0, 1)
 			_draw_trumps(1, 1)
@@ -338,7 +357,11 @@ func continue_round() -> bool:
 
 func _abort_round() -> void:
 	_log("Забвение: раунд пересдаётся без урона и роста ставки.")
+	var previous_player = current_player
+	var previous_count = turn_trump_count
 	_deal_round(false)
+	if current_player == previous_player:
+		turn_trump_count = previous_count
 
 func _timeout(player: int) -> bool:
 	last_error = ""
@@ -386,7 +409,7 @@ func get_bet(player: int) -> int:
 			"conjure":
 				bet += 1
 			"desperation":
-				bet += 100
+				bet += 3
 	for card_id in players[opponent]["table"]:
 		match card_id:
 			"one_up":
@@ -395,12 +418,14 @@ func get_bet(player: int) -> int:
 				bet += 2
 			"shield_assault":
 				bet += 3
-			"shield_assault_plus", "perfect_draw_plus":
+			"shield_assault_plus":
 				bet += 5
+			"perfect_draw_plus":
+				bet += 3
 			"desire":
 				bet += floori(float(players[player]["trumps"].size()) / 2.0)
 			"desperation":
-				bet += 100
+				bet += 3
 	return maxi(1, bet)
 
 func trumps_locked(player: int) -> bool:
@@ -473,15 +498,30 @@ func _exchange_last_open(player: int) -> bool:
 	return true
 
 func _draw_trumps(player: int, count: int) -> void:
+	if config["preset"] == "pure":
+		return
 	for draw_index in range(count):
-		if trump_deck.is_empty():
-			if trump_discard.is_empty():
+		var chance = float(config["hard_chance"])
+		var hard = chance >= 1.0 or (chance > 0.0 and rng.randf() < chance)
+		var candidates = []
+		for i in range(trump_deck.size()):
+			if Catalog.is_hard(trump_deck[i]) == hard:
+				candidates.append(i)
+		if candidates.is_empty():
+			for i in range(trump_discard.size() - 1, -1, -1):
+				if Catalog.is_hard(trump_discard[i]) == hard:
+					trump_deck.append(trump_discard.pop_at(i))
+					candidates.append(trump_deck.size() - 1)
+		if candidates.is_empty():
+			# Preserve finite copies; use the other permitted class if exhausted.
+			if trump_deck.is_empty():
+				trump_deck = trump_discard.duplicate()
+				trump_discard.clear()
+			if trump_deck.is_empty():
 				return
-			trump_deck = trump_discard.duplicate()
-			trump_discard.clear()
-			_shuffle(trump_deck)
-			_log("Сброс козырей перетасован в новую колоду.")
-		var card_id = trump_deck.pop_back()
+			for i in range(trump_deck.size()):
+				candidates.append(i)
+		var card_id = trump_deck.pop_at(candidates[rng.randi_range(0, candidates.size() - 1)])
 		if players[player]["trumps"].size() >= int(config["hand_limit"]):
 			trump_discard.append(card_id)
 			_log("Лишний козырь «%s» сброшен из-за лимита руки." % Catalog.trump_name(card_id))
